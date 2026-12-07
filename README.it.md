@@ -2,11 +2,19 @@
 
 > English version: [README.md](README.md)
 
-QVex è un motore di inferenza per Qwen3.5-9B (MLX 4-bit) su Apple Silicon, scritto su MLX
-con un proprio forward pass, kernel Metal custom e un governor termico pensato
-per un MacBook Air senza ventola. Interfaccia web e API compatibile OpenAI.
-Fa girare anche **Qwen4-35B-A3B** direttamente dalla GGUF di unsloth su un Mac da 16 GB,
-leggendo gli esperti dall'SSD (vedi [Qwen4-35B-A3B](#qwen4-35b-a3b-gguf)).
+QVex è un motore di inferenza per **Apple Silicon** che fa girare modelli Qwen su un MacBook Air
+da 16 GB senza ventola. È scritto su MLX, con forward pass propri e kernel Metal custom. Un governor
+termico tiene d'occhio temperatura ed energia per token, non solo la velocità. Ci sono un'interfaccia
+web, un'API compatibile OpenAI e un client da terminale.
+
+| Modello | Formato | Come gira | Velocità (MacBook Air M5) |
+|---|---|---|---|
+| **Qwen3.5-9B** (predefinito) | MLX 4-bit, o il nostro [qvex-q4](https://huggingface.co/Ry682/qvex-q4) | tutto in memoria | ~25 tok/s, 0,26 J/token |
+| **Qwen4-35B-A3B** | GGUF unsloth `UD-Q4_K_XL` (36 GB) | pesi densi in memoria, esperti letti dall'SSD | 8,5–12 tok/s, 0,34–0,40 J/token |
+
+Per Qwen4 la preparazione e le misure sono nella sezione [Qwen4-35B-A3B](#qwen4-35b-a3b-gguf),
+l'architettura in [reports/qwen4-architettura.md](reports/qwen4-architettura.md). Lo studio sulla
+quantizzazione di qvex-q4 è in [reports/studio-quantizzazione.md](reports/studio-quantizzazione.md).
 
 ## Avvio
 
@@ -16,9 +24,9 @@ leggendo gli esperti dall'SSD (vedi [Qwen4-35B-A3B](#qwen4-35b-a3b-gguf)).
 
 Poi apri http://127.0.0.1:8080. La prima volta crea da solo l'ambiente Python.
 Il modello non viene caricato all'avvio: premi **Load** nell'interfaccia (o manda un messaggio). Con `--preload` lo carica subito.
-Opzioni: `--model DIR`, `--port`, `--mode eco|balanced|max`, `--mtp-mode off|auto|on`, `--preload`.
+Opzioni: `--model DIR|9b|qwen4`, `--port`, `--mode eco|balanced|max`, `--mtp-mode off|auto|on`, `--preload`.
 
-Per la modalità Turbo (decodifica speculativa) serve la testa MTP. Si scarica una volta sola,
+Con Qwen3.5-9B, per la modalità Turbo (decodifica speculativa) serve la testa MTP (quella di Qwen4 è già nella GGUF). Si scarica una volta sola,
 ~490 MB invece dei 14 GB degli shard originali, leggendo solo i byte dei tensori MTP:
 
 ```bash
@@ -101,12 +109,12 @@ LLM/
 
 ## Qwen4-35B-A3B (GGUF)
 
-QVex fa girare [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (35 miliardi di parametri,
-3 attivi) dalla GGUF `UD-Q4_K_XL` di unsloth su un MacBook Air da 16 GB. Il modello pesa 36 GB e non
+[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (35 miliardi di parametri, 3 attivi)
+gira dalla GGUF `UD-Q4_K_XL` di unsloth su un MacBook Air da 16 GB. Il modello pesa 36 GB e non
 sta in memoria, quindi `engine/qwen4/` legge direttamente la GGUF. I pesi densi (~2,5 GB) restano in RAM nei
 loro formati GGUF, e kernel Metal propri calcolano direttamente su di loro, senza convertirli. Gli esperti
 vengono letti dall'SSD quando servono, in una cache LRU dimensionata sulla memoria libera (4–6 GB). La
-tabella n-gram del PLE resta sull'SSD. Il modello predefinito resta Qwen3.5-9B.
+tabella n-gram del PLE resta sull'SSD.
 
 L'implementazione segue il grafo `qwen4exp` di llama.cpp ed è stata verificata strato per strato contro
 llama.cpp (`tests/qwen4_parity.py`). Comprende:
@@ -116,8 +124,6 @@ llama.cpp (`tests/qwen4_parity.py`). Comprende:
 - embedding n-gram PLE;
 - attenzione sparsa QSA oltre i 2.048 token;
 - il blocco MTP.
-
-Note sull'architettura: [reports/qwen4-architettura.md](reports/qwen4-architettura.md).
 
 Preparazione (36 GB da scaricare):
 

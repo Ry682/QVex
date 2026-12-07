@@ -1,18 +1,26 @@
 # QVex
 
-An inference engine for **Qwen3.5-9B on Apple Silicon**, built on MLX with its own forward pass,
-custom Metal kernels and a thermal governor designed for a fanless MacBook Air.
-Web UI and OpenAI-compatible API included. It also runs **Qwen4-35B-A3B** straight from
-unsloth's GGUF on a 16 GB Mac, streaming its experts from the SSD (see [Qwen4-35B-A3B](#qwen4-35b-a3b-gguf)).
+An inference engine for **Apple Silicon** that runs Qwen models on a 16 GB fanless MacBook Air.
+QVex is built on MLX with its own forward passes and custom Metal kernels. A thermal governor watches
+temperature and energy per token, not just speed. A web UI, an OpenAI-compatible API and a terminal
+client are included.
 
-> Italian version: [README.it.md](README.it.md) · Quantization write-up (Italian): [reports/studio-quantizzazione.md](reports/studio-quantizzazione.md)
+| Model | Format | How it runs | Speed (MacBook Air M5) |
+|---|---|---|---|
+| **Qwen3.5-9B** (default) | MLX 4-bit, or our [qvex-q4](https://huggingface.co/Ry682/qvex-q4) | fully in memory | ~25 tok/s, 0.26 J/token |
+| **Qwen4-35B-A3B** | unsloth GGUF `UD-Q4_K_XL` (36 GB) | dense weights in memory, experts streamed from the SSD | 8.5–12 tok/s, 0.34–0.40 J/token |
+
+> Italian version: [README.it.md](README.it.md) · Quantization write-up (Italian): [reports/studio-quantizzazione.md](reports/studio-quantizzazione.md) · Qwen4 architecture notes (Italian): [reports/qwen4-architettura.md](reports/qwen4-architettura.md)
 
 ## Highlights
 
-- **Own Qwen3.5 forward pass** (24 Gated DeltaNet + 8 gated-attention layers) with a Metal kernel for the DeltaNet recurrence; the state can be saved for rollback.
+- **Own forward passes**:
+  - Qwen3.5: 24 Gated DeltaNet + 8 gated-attention layers.
+  - Qwen4 (`qwen4exp`): DeltaNet and attention, a 256-expert MoE, hyper-connections, PLE n-gram embeddings and QSA sparse attention, checked layer by layer against llama.cpp.
+- **Models larger than RAM**: Qwen4's 36 GB GGUF is read in place. Its weights stay in their GGUF formats, Metal kernels compute on them directly, and the routed experts stream into an LRU cache sized from free memory.
 - **Thermal governor**: caps tok/s and pauses prefill to stay under a target temperature (Eco 70 °C / Balanced 80 °C / Max 95 °C). Power and temperature come from [`macmon`](https://github.com/vladkens/macmon), no sudo.
-- **MTP speculative decoding** using Qwen's own MTP head as draft model (~490 MB download, only the MTP tensors are fetched via HTTP Range).
-- **qvex-q4** ([weights on Hugging Face](https://huggingface.co/Ry682/qvex-q4)): a 4-bit quantization built from the bf16 weights with an importance matrix (imatrix). Same MLX format, same speed and memory, **2.7x lower KL** than the stock MLX 4-bit.
+- **Exact MTP speculative decoding** ("turbo") with each model's own MTP head. The state is rolled back when a draft is rejected. Turbo is faster but costs more energy per token, so it is opt-in or used only with thermal headroom.
+- **qvex-q4** ([weights on Hugging Face](https://huggingface.co/Ry682/qvex-q4)): a 4-bit Qwen3.5-9B quantization built with an importance matrix (imatrix). It has **2.7x lower KL** than the stock MLX 4-bit at the same speed and memory.
 - **Agent mode** with sandboxed tools; writing files and running Python require confirmation.
 - **Terminal client** (`./qvex`): chat, one-shot answers with pipes, and agent mode with y/N approvals.
 
@@ -21,7 +29,8 @@ unsloth's GGUF on a 16 GB Mac, streaming its experts from the SSD (see [Qwen4-35
 - Apple Silicon Mac, macOS, 16 GB RAM (developed on a MacBook Air M5)
 - [`uv`](https://github.com/astral-sh/uv) (the first run creates the Python 3.12 venv)
 - [`macmon`](https://github.com/vladkens/macmon) (optional, for power/temperature telemetry): `brew install macmon`
-- A Qwen3.5-9B MLX 4-bit model. Either:
+- For Qwen4-35B-A3B: ~36 GB of disk, see [Qwen4-35B-A3B](#qwen4-35b-a3b-gguf)
+- For Qwen3.5-9B, an MLX 4-bit model. Either:
   - **qvex-q4** in `models/qvex-q4/` (download it from [Hugging Face](https://huggingface.co/Ry682/qvex-q4), see "Getting the model" below), or
   - the LM Studio build `lmstudio-community/Qwen3.5-9B-MLX-4bit` in `~/.lmstudio/models/` (used as fallback, and required by the `quant/`, `tests/` and `bench/` scripts for config/tokenizer).
 
@@ -31,9 +40,9 @@ unsloth's GGUF on a 16 GB Mac, streaming its experts from the SSD (see [Qwen4-35
 ./start.sh
 ```
 
-Open http://127.0.0.1:8080 and press **Load**. Options: `--model DIR`, `--port`, `--mode eco|balanced|max`, `--mtp-mode off|auto|on`, `--preload`.
+Open http://127.0.0.1:8080 and press **Load**. Options: `--model DIR|9b|qwen4`, `--port`, `--mode eco|balanced|max`, `--mtp-mode off|auto|on`, `--preload`.
 
-Turbo mode (speculative decoding) needs the MTP head, downloaded once:
+For Qwen3.5-9B, turbo mode (speculative decoding) needs the MTP head, downloaded once (Qwen4's is inside its GGUF):
 
 ```bash
 .venv/bin/python tools/fetch_mtp.py --bits 4
@@ -78,18 +87,16 @@ Commands inside the chat: `/new`, `/agent [folder]`, `/chat`, `/think on|off`, `
 
 ## Qwen4-35B-A3B (GGUF)
 
-QVex runs [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (35B parameters, 3B active)
+[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (35B parameters, 3B active) runs
 from unsloth's `UD-Q4_K_XL` GGUF on a 16 GB MacBook Air. The 36 GB model does not fit in memory, so
 `engine/qwen4/` reads the GGUF directly. The dense weights (~2.5 GB) stay in RAM in their GGUF formats,
 and custom Metal kernels compute with them without converting. The routed experts are read from the SSD
 on demand into an LRU cache sized from the free memory (4–6 GB). The PLE n-gram table stays on the SSD.
-Qwen3.5-9B remains the default model.
 
 The implementation follows llama.cpp's `qwen4exp` graph, checked layer by layer against llama.cpp
 (`tests/qwen4_parity.py`): Gated DeltaNet and gated attention, a 256-expert MoE (top-8 + shared)
 in every layer, 4-stream hyper-connections, PLE n-gram embeddings, QSA sparse attention past
-2,048 tokens and the MTP block. Architecture notes (Italian): [reports/qwen4-architettura.md](reports/qwen4-architettura.md).
-
+2,048 tokens and the MTP block. 
 Setup (36 GB download):
 
 ```bash
