@@ -1,6 +1,6 @@
 """HTTP server: OpenAI-compatible chat API + telemetry + web UI.
 
-    .venv/bin/python -m engine.server [--model DIR] [--port 8080] [--mode balanced]
+    .venv/bin/python -m engine.server [--model DIR|qwen4|9b] [--port 8080] [--mode balanced]
 """
 
 import argparse
@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .agent import SYSTEM, TOOLS, Agent, ToolError, check_root
 from .engine import DEFAULT_MTP, MTP_MODES, Engine
+from .qwen4_backend import QWEN4_DIR
 from .sampler import SamplingParams
 from .thermal import MODES
 from .tokenizer import ChatTokenizer
@@ -25,6 +26,7 @@ LMSTUDIO_MODEL = Path.home() / ".lmstudio/models/lmstudio-community/Qwen3.5-9B-M
 OUR_MODEL = Path(__file__).resolve().parent.parent / "models/qvex-q4"  # built by quant/ (imatrix 4-bit)
 DEFAULT_MODEL = OUR_MODEL if (OUR_MODEL / "model.safetensors").exists() else LMSTUDIO_MODEL
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+MODEL_ALIASES = {"9b": DEFAULT_MODEL, "qwen3.5": DEFAULT_MODEL, "qwen4": QWEN4_DIR}
 
 app = FastAPI(title="QVex")
 
@@ -40,9 +42,7 @@ engine: Engine | None = None
 
 
 def _params(body: dict, thinking: bool) -> SamplingParams:
-    # Qwen3.5 recommended defaults differ between thinking and direct answers
-    d = SamplingParams(temperature=0.6, top_p=0.95, top_k=20) if thinking else \
-        SamplingParams(temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5)
+    d = engine.default_params(thinking)  # the loaded model's recommended sampling
     return SamplingParams(
         temperature=float(body.get("temperature", d.temperature)),
         top_p=float(body.get("top_p", d.top_p)),
@@ -228,7 +228,6 @@ async def agent_confirm(request: Request):
     return {"ok": True}
 
 
-KV_BYTES_PER_TOKEN = 8 * 2 * 4 * 256 * 2  # 8 attention layers x K,V x 4 kv heads x 256 dims x bf16
 _ctx_tok: ChatTokenizer | None = None
 
 
@@ -245,7 +244,7 @@ async def context(request: Request):
         msgs = [{"role": "system", "content": SYSTEM.format(root=body.get("workspace") or DEFAULT_WORKSPACE)}] + msgs
         tools = TOOLS
     if _ctx_tok is None:
-        _ctx_tok = await asyncio.to_thread(ChatTokenizer, engine.model_dir)
+        _ctx_tok = await asyncio.to_thread(ChatTokenizer, engine.tok_dir)
 
     def size(ms, t=tools):
         return len(_ctx_tok.encode(_ctx_tok.render(ms, False, thinking, t)))
@@ -268,10 +267,9 @@ async def context(request: Request):
         return parts, total
 
     parts, total = await asyncio.to_thread(count)
-    cfg = json.loads((Path(engine.model_dir) / "config.json").read_text())
-    limit = cfg.get("text_config", cfg).get("max_position_embeddings", 262144)
+    limit, kv_bytes = await asyncio.to_thread(engine.context_info)
     return {"total": total, "limit": limit, "parts": parts,
-            "kv_mb": total * KV_BYTES_PER_TOKEN / 1e6, "kv_bytes_per_token": KV_BYTES_PER_TOKEN}
+            "kv_mb": total * kv_bytes / 1e6, "kv_bytes_per_token": kv_bytes}
 
 
 @app.get("/v1/models")
@@ -338,7 +336,8 @@ app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 def main():
     global engine
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=str(DEFAULT_MODEL))
+    ap.add_argument("--model", default=str(DEFAULT_MODEL),
+                    help="model folder, or an alias: 9b (default), qwen4 (Qwen4-35B-A3B GGUF)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--mode", default="balanced", choices=list(MODES))
@@ -347,14 +346,18 @@ def main():
     ap.add_argument("--preload", action="store_true",
                     help="load the model at startup (default: wait for 'Load' or the first chat request)")
     args = ap.parse_args()
+    args.model = str(MODEL_ALIASES.get(args.model.lower(), args.model))
     t0 = time.perf_counter()
     if args.preload:
         print(f"Loading {args.model} ...", flush=True)
     engine = Engine(args.model, args.mode, args.mtp or None, args.mtp_mode, preload=args.preload)
     if args.preload:
-        print(f"MTP: {'loaded, mode ' + engine.mtp_mode if engine.mtp else 'not available'}", flush=True)
+        has = engine.mtp is not None or (engine.qwen4 and engine.mtp_path is not None)
+        print(f"MTP: {'loaded, mode ' + engine.mtp_mode if has else 'not available'}", flush=True)
     else:
         print(f"Model not loaded: press 'Load' in the web UI ({args.model})", flush=True)
+    if engine.qwen4:
+        print(f"Model: {engine.model_name} (GGUF backend, MTP block in the GGUF)", flush=True)
     print(f"Ready in {time.perf_counter() - t0:.1f}s -> http://{args.host}:{args.port}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

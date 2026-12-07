@@ -5,6 +5,7 @@ jobs and receive events through a callback.
 """
 
 import gc
+import json
 import queue
 import threading
 import time
@@ -16,6 +17,7 @@ import mlx.core as mx
 
 from .model import KVCache, RecurrentCache, load_model
 from .mtp import load_mtp
+from . import qwen4_backend
 from .sampler import Sampler, SamplingParams
 from .speculative import decode, mtp_prefill
 from .telemetry import PowerMonitor
@@ -30,6 +32,7 @@ THINK_GRACE = 64  # past the budget, wait up to this many tokens for a line brea
 DEFAULT_MTP = Path(__file__).resolve().parent.parent / "models/qwen3.5-9b-mtp/mtp-4bit.safetensors"
 MTP_MODES = ("off", "auto", "on")
 AUTO_MTP_MARGIN_C = 5.0  # auto: use MTP only while this far below the thermal target
+KV_BYTES_PER_TOKEN = 8 * 2 * 4 * 256 * 2  # Qwen3.5-9B: 8 attention layers x K,V x 4 kv heads x 256 dims x bf16
 
 
 @dataclass
@@ -57,12 +60,21 @@ class Snapshot:
     layers: list[dict]
     mtp: dict | None = None
     last_hidden: mx.array | None = None
+    state: dict | None = None  # Qwen4: its Cache.snapshot() (layers stays empty)
 
 
 class Engine:
     def __init__(self, model_dir: str | Path, mode: str = "balanced",
                  mtp_path: str | Path | None = DEFAULT_MTP, mtp_mode: str = "auto", preload: bool = True):
         self.model_dir = Path(model_dir)
+        # Qwen4-35B-A3B from GGUF (engine/qwen4_backend.py): its MTP block lives in the GGUF
+        self.qwen4 = qwen4_backend.is_qwen4(self.model_dir)
+        self.tok_dir = qwen4_backend.tokenizer_dir(self.model_dir) if self.qwen4 else self.model_dir
+        if self.qwen4:
+            has = qwen4_backend.has_mtp(self.model_dir)
+            mtp_path = qwen4_backend.find_gguf(self.model_dir) if has else None
+            if mtp_mode == "auto":
+                mtp_mode = qwen4_backend.DEFAULT_MTP_MODE
         self.mtp_path = Path(mtp_path) if mtp_path and Path(mtp_path).exists() else None
         self.mtp = None
         self.model = None
@@ -105,6 +117,8 @@ class Engine:
     def set_mtp_mode(self, mode: str):
         if mode not in MTP_MODES:
             raise ValueError(f"unknown MTP mode {mode!r}")
+        if mode != "off" and self.qwen4 and self.mtp_path is None:
+            raise ValueError(f"{self.model_name} has no MTP block")
         if mode != "off" and self.mtp_path is None:
             raise ValueError("MTP head not loaded (run tools/fetch_mtp.py)")
         self.mtp_mode = mode
@@ -119,7 +133,25 @@ class Engine:
 
     @property
     def model_name(self) -> str:
-        return self.model_dir.name
+        return self.tok_dir.name if self.qwen4 else self.model_dir.name
+
+    def default_params(self, thinking: bool, max_tokens: int = 4096) -> SamplingParams:
+        """The model's recommended sampling (callers override single fields)."""
+        if self.qwen4:
+            mode = qwen4_backend.SAMPLING if thinking else qwen4_backend.SAMPLING_DIRECT
+            return SamplingParams(**mode, max_tokens=max_tokens)
+        # Qwen3.5 recommended defaults differ between thinking and direct answers
+        if thinking:
+            return SamplingParams(temperature=0.6, top_p=0.95, top_k=20, max_tokens=max_tokens)
+        return SamplingParams(temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5, max_tokens=max_tokens)
+
+    def context_info(self) -> tuple[int, int]:
+        """(context length, KV-cache bytes per token); works with the model unloaded."""
+        if self.qwen4:
+            return qwen4_backend.context_info(self.model_dir)
+        cfg = json.loads((self.model_dir / "config.json").read_text())
+        limit = cfg.get("text_config", cfg).get("max_position_embeddings", 262144)
+        return limit, KV_BYTES_PER_TOKEN
 
     # ------------------------------------------------------------ worker
 
@@ -155,7 +187,15 @@ class Engine:
         self.state, self._error = "loading", None
         try:
             info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
-            mx.set_wired_limit(info["max_recommended_working_set_size"])
+            # Qwen4: no wired limit. Its weights stream from the GGUF, and wiring the working
+            # set measured 9.4 -> 8.2 tok/s with the GPU clock at ~740 instead of ~1000 MHz
+            mx.set_wired_limit(0 if self.qwen4 else info["max_recommended_working_set_size"])
+            if self.qwen4:
+                self.model = qwen4_backend.Qwen4Backend(self.model_dir)
+                self.tok = ChatTokenizer(self.tok_dir)
+                self.model.warmup()
+                self.state = "loaded"
+                return
             self.model = load_model(self.model_dir)
             self.tok = ChatTokenizer(self.model_dir)
             if self.mtp_path:
@@ -197,6 +237,10 @@ class Engine:
         c.k, c.v, c.offset = s["k"], s["v"], s["offset"]
 
     def _take_snapshot(self, tokens, cache, mtp_cache, last_hidden) -> Snapshot:
+        if self.qwen4:
+            state = self.model.snapshot(cache)
+            assert state["tokens"] == list(tokens)
+            return Snapshot(list(tokens), [], state=state)
         layers = []
         for c in cache:
             if isinstance(c, KVCache):
@@ -214,6 +258,8 @@ class Engine:
         return snap
 
     def _restore(self, snap: Snapshot):
+        if self.qwen4:
+            return self.model.restore(snap.state), None, None
         cache = self.model.make_cache()
         for c, s in zip(cache, snap.layers):
             if isinstance(c, KVCache):
@@ -236,6 +282,10 @@ class Engine:
             if job.cancelled.is_set():
                 return None, None
             t0 = time.perf_counter()
+            if self.qwen4:
+                logits = self.model.prefill(ids[i : i + PREFILL_CHUNK], cache)
+                self.governor.pace_prefill(time.perf_counter() - t0)
+                continue
             chunk = mx.array([ids[i : i + PREFILL_CHUNK]])
             if mtp_cache is not None:
                 logits, hidden = self.model(chunk, cache, return_hidden=True)
@@ -279,14 +329,18 @@ class Engine:
             return job.emit({"type": "done", "finish_reason": "cancelled", "stats": {}})
         t_first = time.perf_counter()
 
-        sampler = Sampler(job.params, model.cfg.vocab_size)
+        sampler = Sampler(job.params, model.vocab_size if self.qwen4 else model.cfg.vocab_size)
         decoder = StreamDecoder(tok)
         in_reasoning = job.enable_thinking
         max_tokens = job.params.max_tokens
 
         spec, forced = {}, []
-        tokens = decode(model, sampler, cache, logits[0, -1], last_hidden,
-                        self.mtp, mtp_cache, self._use_mtp, spec, forced)
+        if self.qwen4:
+            tokens = model.decode(sampler, cache, logits[0, -1], forced, use_mtp=self._use_mtp, spec=spec)
+        else:
+            tokens = decode(model, sampler, cache, logits[0, -1], last_hidden,
+                            self.mtp, mtp_cache, self._use_mtp, spec, forced)
+        think_close = model.think_close if self.qwen4 else THINK_CLOSE
         budget = job.thinking_budget if job.enable_thinking else None
         n, n_reasoning, closing, answered, finish = 0, 0, False, False, "length"
         t_last_stats = t_first
@@ -302,7 +356,7 @@ class Engine:
                 if budget is not None and not closing and n_reasoning >= budget and \
                         (n_reasoning >= budget + THINK_GRACE or "\n" in (text or "")):
                     closing = True
-                    forced.extend(tok.encode(THINK_CLOSE))
+                    forced.extend(tok.encode(think_close))
             if text:
                 if in_reasoning and THINK_END in text:
                     before, text = text.split(THINK_END, 1)
@@ -397,6 +451,7 @@ class Engine:
             "busy": self.busy,
             "mtp_mode": self.mtp_mode,
             "mtp_available": self.mtp_path is not None,
+            "mtp_supported": not self.qwen4 or self.mtp_path is not None,  # False: the model has no MTP head at all
             "model_state": self.state,
             "memory_gb": mx.get_active_memory() / 1e9,
             "context_cached": len(self.snapshot.tokens) if self.snapshot else 0,  # tokens kept for the next turn

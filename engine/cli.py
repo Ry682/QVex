@@ -5,6 +5,7 @@
     ./qvex "question"               one answer, then exit (stdin is attached: cat f.py | ./qvex "explain")
     ./qvex --agent ~/QVex/test      agent mode on a folder
     ./qvex --think                  short reasoning (512 tokens) instead of none
+    ./qvex --model qwen4            start the server with Qwen4-35B-A3B (GGUF) instead of the 9B
 
 If no server is running on the port, one is started in the background and stopped on exit,
 so the model is loaded once and the web UI keeps working at the same address meanwhile.
@@ -32,7 +33,8 @@ HELP = """commands:
   /chat             back to plain chat
   /think on|off     short reasoning on or off
   /mode eco|balanced|max   thermal mode
-  /load  /eject     load or free the model (~5 GB)
+  /turbo on|off|auto       MTP: ~30% faster, ~75% more energy per token
+  /load  /eject     load or free the model (~5 GB for the 9B, ~8.5 GB for Qwen4)
   /status           model, temperature, power
   /quit             exit (also Ctrl+D)
 Ctrl+C stops the answer. Shift+Enter is not available here: end a line with \\ to continue it."""
@@ -76,8 +78,8 @@ def stats_line(s: dict, extra: list[str] = ()) -> str:
 # ------------------------------------------------------------------ server
 
 class Server:
-    def __init__(self, host: str, port: int):
-        self.host, self.port, self.proc = host, port, None
+    def __init__(self, host: str, port: int, model: str | None = None):
+        self.host, self.port, self.proc, self.model = host, port, None, model
 
     def conn(self, timeout=None):
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
@@ -104,11 +106,16 @@ class Server:
 
     def ensure(self):
         if self.alive():
+            if self.model:
+                running = self.request("GET", "/v1/models")["data"][0]["id"]
+                info(f"a server is already running on {self.host}:{self.port} with {running}: "
+                     f"--model {self.model} is ignored")
             return
         info(f"starting the QVex server on {self.host}:{self.port} …")
         log = open(ROOT / "results/cli-server.log", "w") if (ROOT / "results").is_dir() else subprocess.DEVNULL
         self.proc = subprocess.Popen([sys.executable, "-m", "engine.server", "--host", self.host,
-                                      "--port", str(self.port)], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+                                      "--port", str(self.port), *(["--model", self.model] if self.model else [])],
+                                     cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         atexit.register(self.stop)
         for _ in range(120):
             if self.proc.poll() is not None:
@@ -352,6 +359,9 @@ def command(s: Session, line: str) -> bool:
         elif cmd == "mode":
             r = s.server.request("POST", "/api/mode", {"mode": arg})
             info(f"thermal mode {r['mode']} · target {r['target_c']:.0f} °C")
+        elif cmd == "turbo":
+            r = s.server.request("POST", "/api/mtp", {"mode": arg or "on"})
+            info(f"turbo (MTP) {r['mtp_mode']}")
         elif cmd in ("load", "eject"):
             info("loading …" if cmd == "load" else "ejecting …")
             r = s.server.request("POST", "/api/load" if cmd == "load" else "/api/unload", {}, timeout=300)
@@ -420,11 +430,12 @@ def main():
     ap.add_argument("--think", action="store_true", help=f"short reasoning ({THINK_BUDGET} tokens)")
     ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--plain", action="store_true", help="simple line mode instead of the full-screen interface")
+    ap.add_argument("--model", help="model for a server started here: qwen4, 9b (default) or a folder")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args()
 
-    server = Server(args.host, args.port)
+    server = Server(args.host, args.port, args.model)
     server.ensure()
     if args.agent == "":
         args.agent = server.request("GET", "/api/agent/workspace")["default"]

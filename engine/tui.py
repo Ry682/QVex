@@ -30,7 +30,7 @@ TEMP_SCALE, WATT_SCALE = 105, 25  # full width of the temperature and power bars
 BAR = 37
 MODES = ["eco", "balanced", "max"]
 CTX_ROWS = 8  # context rows listed before "… N earlier"
-HELP = ("/new  /agent [folder]  /chat  /think on|off  /mode eco|balanced|max  /load  /eject  /quit\n"
+HELP = ("/new  /agent [folder]  /chat  /think on|off  /mode eco|balanced|max  /turbo on|off|auto  /load  /eject  /quit\n"
         "Esc stops the answer. Keys are listed at the bottom.")
 
 
@@ -364,7 +364,8 @@ class QVexApp(App):
         rows.add_row("memory", bar(ram_u / ram_t, 14, ram_u / ram_t > 0.92), f"{ram_u:.1f}/{ram_t:.0f} GB")
         label = {"eco": "Eco", "balanced": "Balanced", "max": "Max"}.get(t.get("mode"), t.get("mode"))
         info = kv([("heat mode", f"{label} · {target:.0f} °C"),
-                   ("turbo (MTP)", t.get("mtp_mode", "—") if t.get("mtp_available") else "not installed"),
+                   ("turbo (MTP)", t.get("mtp_mode", "—") if t.get("mtp_available") else
+                    "n/a for this model" if t.get("mtp_supported") is False else "not installed"),
                    ("speed cap", f"{t['tps_cap']:.0f} tok/s" if t.get("tps_cap") else "none")])
         self.query_one("#machine", Static).update(section("Machine · live", rows, info))
 
@@ -453,6 +454,8 @@ class QVexApp(App):
             self.refresh_context()
         elif cmd == "mode":
             self.set_mode(arg)
+        elif cmd == "turbo":
+            self.set_turbo(arg or "on")
         elif cmd in ("load", "eject"):
             self.load_eject(cmd)
         else:
@@ -478,6 +481,15 @@ class QVexApp(App):
         try:
             r = self.server.request("POST", "/api/mode", {"mode": mode})
             self.call_from_thread(self.notify, f"Heat mode {r['mode']} · target {r['target_c']:.0f} °C")
+        except (OSError, RuntimeError) as e:
+            self.call_from_thread(self.note, str(e), True)
+        self.poll()
+
+    @work(thread=True)
+    def set_turbo(self, mode: str):
+        try:
+            r = self.server.request("POST", "/api/mtp", {"mode": mode})
+            self.call_from_thread(self.notify, f"Turbo (MTP) {r['mtp_mode']}")
         except (OSError, RuntimeError) as e:
             self.call_from_thread(self.note, str(e), True)
         self.poll()

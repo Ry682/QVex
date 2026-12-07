@@ -4,13 +4,24 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from jinja2 import TemplateError
+from jinja2 import TemplateError, nodes
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 
 def _raise(msg):
     raise TemplateError(msg)
+
+
+class GenerationTag(Extension):
+    """Hugging Face's `{% generation %} ... {% endgeneration %}` (marks assistant tokens for
+    return_assistant_tokens_mask): plain jinja2 rejects it, here its body renders unchanged."""
+    tags = {"generation"}
+
+    def parse(self, parser) -> list[nodes.Node]:
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
 class ChatTokenizer:
@@ -21,7 +32,8 @@ class ChatTokenizer:
 
         tpl_file = model_dir / "chat_template.jinja"
         source = tpl_file.read_text() if tpl_file.exists() else cfg["chat_template"]
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=[GenerationTag])
         env.globals["raise_exception"] = _raise
         env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
         env.filters["tojson"] = lambda x, indent=None, ensure_ascii=False: json.dumps(

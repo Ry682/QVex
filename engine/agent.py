@@ -13,7 +13,6 @@ import sys
 import uuid
 from pathlib import Path
 
-from .sampler import SamplingParams
 
 MAX_STEPS = 10
 RESULT_CHARS = 6000   # tool output given back to the model: every char is prefill, i.e. heat
@@ -222,8 +221,7 @@ class Agent:
         loop = asyncio.get_running_loop()
         events: asyncio.Queue = asyncio.Queue()
         thinking = self.budget != 0
-        params = SamplingParams(temperature=0.6, top_p=0.95, top_k=20, max_tokens=4096) if thinking else \
-            SamplingParams(temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5, max_tokens=4096)
+        params = self.engine.default_params(thinking, max_tokens=4096)
         self.job = self.engine.submit(self.messages, params, thinking,
                                       lambda ev: loop.call_soon_threadsafe(events.put_nowait, ev),
                                       self.budget if thinking else None, TOOLS)
