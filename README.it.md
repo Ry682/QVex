@@ -5,6 +5,8 @@
 QVex è un motore di inferenza per Qwen3.5-9B (MLX 4-bit) su Apple Silicon, scritto su MLX
 con un proprio forward pass, kernel Metal custom e un governor termico pensato
 per un MacBook Air senza ventola. Interfaccia web e API compatibile OpenAI.
+Fa girare anche **Qwen4-35B-A3B** direttamente dalla GGUF di unsloth su un Mac da 16 GB,
+leggendo gli esperti dall'SSD (vedi [Qwen4-35B-A3B](#qwen4-35b-a3b-gguf)).
 
 ## Avvio
 
@@ -60,6 +62,7 @@ LLM/
 ├── qvex              QVex nel terminale
 ├── requirements.txt  librerie Python
 ├── engine/           il motore (Python + MLX + kernel Metal)
+│   └── qwen4/        Qwen4-35B-A3B dalla GGUF: lettura, kernel Metal per i formati GGUF, modello, cache esperti
 ├── web/              l'interfaccia nel browser
 ├── tools/            scaricare e preparare i pesi
 ├── quant/            la nostra quantizzazione (imatrix, sensibilità, valutazione)
@@ -84,12 +87,76 @@ LLM/
 | `engine/telemetry.py` | Potenza, temperatura, uso GPU/CPU e memoria via `macmon` (senza sudo) |
 | `engine/sampler.py` | temperature / top-k / top-p / presence penalty |
 | `engine/tokenizer.py` | Tokenizer + chat template senza `transformers` |
+| `engine/qwen4_backend.py` | Adattatore Qwen4 per il motore: prefill, generazione con MTP e rollback, campionamento |
+| `engine/qwen4/model.py` | Forward pass Qwen4 (DeltaNet, attenzione + QSA, MoE, hyper-connection, PLE, MTP) e cache degli esperti |
+| `tools/qwen4_setup.py`, `tools/gguf_inspect.py` | File del tokenizer per Qwen4; ispezione dei metadati e dei tensori di una GGUF |
+| `tools/gpu_lock.py` | Fa girare un comando che carica un modello senza sovrapporsi ad altri |
 | `tools/fetch_mtp.py` | Scarica solo i tensori MTP (HTTP Range) e li quantizza |
 | `tests/parity.py` | Confronto con `mlx_lm` (`ref` poi `ours`) |
 | `tests/rollback_test.py`, `tests/mtp_teacher.py` | Rollback dello stato ricorrente, MTP contro decodifica normale |
 | `tests/chat_smoke.py` | Prova veloce di una chat completa |
+| `tests/qwen4_*.py` | Qwen4: parità con llama.cpp, kernel, QSA, rollback, MTP, chat; misure di velocità, energia e qualità |
 | `bench/bench.py` | Velocità + watt + temperatura (anche in modalità prolungata) |
 | `bench/mtp_bench.py` | Normale vs MTP: tok/s, J/token, accettazione |
+
+## Qwen4-35B-A3B (GGUF)
+
+QVex fa girare [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (35 miliardi di parametri,
+3 attivi) dalla GGUF `UD-Q4_K_XL` di unsloth su un MacBook Air da 16 GB. Il modello pesa 36 GB e non
+sta in memoria, quindi `engine/qwen4/` legge direttamente la GGUF. I pesi densi (~2,5 GB) restano in RAM nei
+loro formati GGUF, e kernel Metal propri calcolano direttamente su di loro, senza convertirli. Gli esperti
+vengono letti dall'SSD quando servono, in una cache LRU dimensionata sulla memoria libera (4–6 GB). La
+tabella n-gram del PLE resta sull'SSD. Il modello predefinito resta Qwen3.5-9B.
+
+L'implementazione segue il grafo `qwen4exp` di llama.cpp ed è stata verificata strato per strato contro
+llama.cpp (`tests/qwen4_parity.py`). Comprende:
+- Gated DeltaNet e attenzione con gate;
+- un MoE da 256 esperti (8 più uno condiviso) in ogni strato;
+- hyper-connection a 4 flussi;
+- embedding n-gram PLE;
+- attenzione sparsa QSA oltre i 2.048 token;
+- il blocco MTP.
+
+Note sull'architettura: [reports/qwen4-architettura.md](reports/qwen4-architettura.md).
+
+Preparazione (36 GB da scaricare):
+
+```bash
+.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir models/qwen4-35b-a3b
+.venv/bin/python tools/qwen4_setup.py     # file del tokenizer accanto alla GGUF (copia il tokenizer.json del 9B)
+```
+
+`tools/qwen4_setup.py` prende `tokenizer.json` dalla cartella LM Studio di Qwen3.5-9B. Il vocabolario della
+GGUF è identico, e lo script lo verifica.
+
+Avvio: `./start.sh --model qwen4` oppure `./qvex --model qwen4`. Nel terminale, `/turbo on|off|auto`
+accende o spegne la decodifica speculativa MTP. Conviene chiudere prima le app che occupano molta memoria:
+ogni GB libero va alla cache degli esperti e risparmia letture dall'SSD.
+
+Misure su MacBook Air M5 16 GB (senza ventola), con prompt vari in italiano, inglese e codice, e cache già calda:
+
+| | Velocità | Energia | Temperatura |
+|---|---|---|---|
+| generazione, predefinita | 8,5–12 tok/s | 0,34–0,40 J/token | 50–60 °C |
+| generazione, `/turbo on` (MTP, 76% di bozze accettate) | 11–13,5 tok/s | 0,59–0,66 J/token | 60–73 °C |
+| lettura di un prompt da 8.192 token | ~96 tok/s | 80 mJ/token | ~70 °C |
+| generazione dopo 8.192 token | 6–8 tok/s | 0,51–0,54 J/token | ~70 °C |
+
+L'MTP è esatto: una bozza viene tenuta solo se il modello estrae proprio quel token, quindi la
+distribuzione dell'output non cambia. È **spento di default**: con l'MTP la GPU lavora senza pause e
+macOS ne alza il clock da ~930 a ~1.400 MHz, quindi ogni token costa circa il 75% di energia in più.
+La velocità è limitata dalla banda di memoria (~3 GB di pesi letti per token) e dalla latenza dell'SSD
+quando un esperto non è in cache. Le scorciatoie che guadagnano velocità a scapito della qualità sono
+state misurate e scartate:
+- riquantizzare i pesi densi;
+- usare meno esperti per token;
+- saltare gli esperti che mancano dalla cache.
+
+Le misure di KL sono in `tests/qwen4_kl.py` e `tests/qwen4_skip_kl.py`.
+
+Il campionamento segue il model card:
+- con ragionamento: T 1,0, top-p 0,95, top-k 20;
+- senza ragionamento: T 0,7, top-p 0,8, top-k 20, presence penalty 1,5.
 
 ## Il nostro modello (qvex-q4)
 

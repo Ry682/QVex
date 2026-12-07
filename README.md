@@ -2,7 +2,8 @@
 
 An inference engine for **Qwen3.5-9B on Apple Silicon**, built on MLX with its own forward pass,
 custom Metal kernels and a thermal governor designed for a fanless MacBook Air.
-Web UI and OpenAI-compatible API included.
+Web UI and OpenAI-compatible API included. It also runs **Qwen4-35B-A3B** straight from
+unsloth's GGUF on a 16 GB Mac, streaming its experts from the SSD (see [Qwen4-35B-A3B](#qwen4-35b-a3b-gguf)).
 
 > Italian version: [README.it.md](README.it.md) · Quantization write-up (Italian): [reports/studio-quantizzazione.md](reports/studio-quantizzazione.md)
 
@@ -75,6 +76,54 @@ Keys: `Esc` stop, `Ctrl+N` new chat, `Ctrl+T` reasoning, `Ctrl+G` agent, `Ctrl+O
 Commands inside the chat: `/new`, `/agent [folder]`, `/chat`, `/think on|off`, `/mode eco|balanced|max`,
 `/load`, `/eject`, `/status`, `/quit`. End a line with `\` to continue it on the next one.
 
+## Qwen4-35B-A3B (GGUF)
+
+QVex runs [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (35B parameters, 3B active)
+from unsloth's `UD-Q4_K_XL` GGUF on a 16 GB MacBook Air. The 36 GB model does not fit in memory, so
+`engine/qwen4/` reads the GGUF directly. The dense weights (~2.5 GB) stay in RAM in their GGUF formats,
+and custom Metal kernels compute with them without converting. The routed experts are read from the SSD
+on demand into an LRU cache sized from the free memory (4–6 GB). The PLE n-gram table stays on the SSD.
+Qwen3.5-9B remains the default model.
+
+The implementation follows llama.cpp's `qwen4exp` graph, checked layer by layer against llama.cpp
+(`tests/qwen4_parity.py`): Gated DeltaNet and gated attention, a 256-expert MoE (top-8 + shared)
+in every layer, 4-stream hyper-connections, PLE n-gram embeddings, QSA sparse attention past
+2,048 tokens and the MTP block. Architecture notes (Italian): [reports/qwen4-architettura.md](reports/qwen4-architettura.md).
+
+Setup (36 GB download):
+
+```bash
+.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir models/qwen4-35b-a3b
+.venv/bin/python tools/qwen4_setup.py     # tokenizer files next to the GGUF (copies the 9B tokenizer.json)
+```
+
+`tools/qwen4_setup.py` takes `tokenizer.json` from the LM Studio Qwen3.5-9B folder: the GGUF vocabulary
+is identical to it, which the script checks.
+
+Run it with `./start.sh --model qwen4` or `./qvex --model qwen4`. In the terminal, `/turbo on|off|auto`
+toggles MTP speculative decoding. Close memory-hungry apps first: every GB left free goes to the
+expert cache and saves SSD reads.
+
+Measured on a MacBook Air M5 16 GB (fanless), varied Italian/English/code prompts, cache warm:
+
+| | Speed | Energy | Temperature |
+|---|---|---|---|
+| decode, default | 8.5–12 tok/s | 0.34–0.40 J/token | 50–60 °C |
+| decode, `/turbo on` (MTP, 76% drafts accepted) | 11–13.5 tok/s | 0.59–0.66 J/token | 60–73 °C |
+| prompt, 8,192 tokens | ~96 tok/s | 80 mJ/token | ~70 °C |
+| decode after 8,192 tokens | 6–8 tok/s | 0.51–0.54 J/token | ~70 °C |
+
+MTP is exact: each draft is kept only when the model samples that same token, so the output
+distribution does not change. It is **off by default**: the GPU then runs back to back, and macOS
+raises its clock from ~930 to ~1,400 MHz, so a token costs ~75% more energy.
+Speed is limited by memory bandwidth (~3 GB of weights read per token) and by SSD latency on expert
+misses. Shortcuts that would trade quality for speed were measured and rejected: re-quantizing the
+dense weights, fewer experts per token, and skipping missing experts. The KL measurements are in
+`tests/qwen4_kl.py` and `tests/qwen4_skip_kl.py`.
+
+Sampling follows the model card: T 1.0 / top-p 0.95 / top-k 20 with reasoning, and
+T 0.7 / top-p 0.8 / top-k 20 / presence penalty 1.5 without it.
+
 ## qvex-q4 results
 
 Measured on 40 held-out evaluation windows (KL against the original bf16 model), MacBook Air M5:
@@ -123,11 +172,12 @@ Or rebuild qvex-q4 from scratch, which needs ~20 GB of disk for the original wei
 
 ```
 engine/       the engine (Python + MLX + Metal kernels), server and terminal client (cli.py)
+engine/qwen4/ Qwen4-35B-A3B from GGUF: loader, Metal kernels for the GGUF formats, model, expert cache
 web/          browser UI
 tools/        fetch and prepare weights
 quant/        our quantization (imatrix, sensitivity, evaluation)
 data/         calibration/evaluation texts, sensitivity results
-tests/        correctness checks (parity vs mlx_lm, rollback, MTP)
+tests/        correctness checks (parity vs mlx_lm and llama.cpp, rollback, MTP) and Qwen4 benchmarks
 bench/        speed, power and temperature measurements
 reports/      write-ups
 experiments/  unused experiments (native C/Metal engine, paused)
@@ -135,4 +185,4 @@ experiments/  unused experiments (native C/Metal engine, paused)
 
 ## Credits and license
 
-Code: MIT, see [LICENSE](LICENSE). Model weights derived from [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) remain under Qwen's Apache-2.0 license. Inspired by antirez's ds4; built on [MLX](https://github.com/ml-explore/mlx). Calibration texts include public-domain prose from Project Gutenberg.
+Code: MIT, see [LICENSE](LICENSE). Model weights derived from [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) remain under Qwen's Apache-2.0 license; Qwen4-35B-A3B is used from unsloth's GGUF, under its own license. Inspired by antirez's ds4; built on [MLX](https://github.com/ml-explore/mlx). Calibration texts include public-domain prose from Project Gutenberg.
