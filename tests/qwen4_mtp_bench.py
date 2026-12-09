@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mlx.core as mx
 
 from engine import qwen4_backend
+qwen4_backend.TURBO = "mtp"   # these tests are about MTP, not the default split turbo
 from engine.sampler import Sampler, SamplingParams
 from engine.telemetry import PowerMonitor
 from engine.tokenizer import ChatTokenizer

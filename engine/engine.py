@@ -72,7 +72,9 @@ class Engine:
         self.tok_dir = qwen4_backend.tokenizer_dir(self.model_dir) if self.qwen4 else self.model_dir
         if self.qwen4:
             has = qwen4_backend.has_mtp(self.model_dir)
-            mtp_path = qwen4_backend.find_gguf(self.model_dir) if has else None
+            # mtp_path marks turbo as available; Qwen4's split turbo needs no MTP block
+            turbo = has or qwen4_backend.TURBO == "split"
+            mtp_path = qwen4_backend.find_gguf(self.model_dir) if turbo else None
             if mtp_mode == "auto":
                 mtp_mode = qwen4_backend.DEFAULT_MTP_MODE
         self.mtp_path = Path(mtp_path) if mtp_path and Path(mtp_path).exists() else None

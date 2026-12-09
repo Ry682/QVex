@@ -33,7 +33,7 @@ HELP = """commands:
   /chat             back to plain chat
   /think on|off     short reasoning on or off
   /mode eco|balanced|max   thermal mode
-  /turbo on|off|auto       MTP: ~30% faster, ~75% more energy per token
+  /turbo on|off|auto       faster, more energy per token (9B: MTP, Qwen4: split)
   /load  /eject     load or free the model (~5 GB for the 9B, ~8.5 GB for Qwen4)
   /status           model, temperature, power
   /quit             exit (also Ctrl+D)
@@ -361,7 +361,7 @@ def command(s: Session, line: str) -> bool:
             info(f"thermal mode {r['mode']} · target {r['target_c']:.0f} °C")
         elif cmd == "turbo":
             r = s.server.request("POST", "/api/mtp", {"mode": arg or "on"})
-            info(f"turbo (MTP) {r['mtp_mode']}")
+            info(f"turbo {r['mtp_mode']}")
         elif cmd in ("load", "eject"):
             info("loading …" if cmd == "load" else "ejecting …")
             r = s.server.request("POST", "/api/load" if cmd == "load" else "/api/unload", {}, timeout=300)

@@ -26,7 +26,7 @@ Poi apri http://127.0.0.1:8080. La prima volta crea da solo l'ambiente Python.
 Il modello non viene caricato all'avvio: premi **Load** nell'interfaccia (o manda un messaggio). Con `--preload` lo carica subito.
 Opzioni: `--model DIR|9b|qwen4`, `--port`, `--mode eco|balanced|max`, `--mtp-mode off|auto|on`, `--preload`.
 
-Con Qwen3.5-9B, per la modalità Turbo (decodifica speculativa) serve la testa MTP (quella di Qwen4 è già nella GGUF). Si scarica una volta sola,
+Con Qwen3.5-9B, per la modalità Turbo (decodifica speculativa) serve la testa MTP (il turbo di Qwen4 non richiede download). Si scarica una volta sola,
 ~490 MB invece dei 14 GB degli shard originali, leggendo solo i byte dei tensori MTP:
 
 ```bash
@@ -136,7 +136,7 @@ Preparazione (36 GB da scaricare):
 GGUF è identico, e lo script lo verifica.
 
 Avvio: `./start.sh --model qwen4` oppure `./qvex --model qwen4`. Nel terminale, `/turbo on|off|auto`
-accende o spegne la decodifica speculativa MTP. Conviene chiudere prima le app che occupano molta memoria:
+accende o spegne il turbo (lo split). Conviene chiudere prima le app che occupano molta memoria:
 ogni GB libero va alla cache degli esperti e risparmia letture dall'SSD.
 
 Misure su MacBook Air M5 16 GB (senza ventola), con prompt vari in italiano, inglese e codice, e cache già calda:
@@ -144,13 +144,16 @@ Misure su MacBook Air M5 16 GB (senza ventola), con prompt vari in italiano, ing
 | | Velocità | Energia | Temperatura |
 |---|---|---|---|
 | generazione, predefinita | 8,5–12 tok/s | 0,34–0,40 J/token | 50–60 °C |
-| generazione, `/turbo on` (MTP, 76% di bozze accettate) | 11–13,5 tok/s | 0,59–0,66 J/token | 60–73 °C |
+| generazione, `/turbo on` (split) | 11–14 tok/s | 0,58–0,71 J/token | 60–71 °C |
 | lettura di un prompt da 8.192 token | ~96 tok/s | 80 mJ/token | ~70 °C |
 | generazione dopo 8.192 token | 6–8 tok/s | 0,51–0,54 J/token | ~70 °C |
 
-L'MTP è esatto: una bozza viene tenuta solo se il modello estrae proprio quel token, quindi la
-distribuzione dell'output non cambia. È **spento di default**: con l'MTP la GPU lavora senza pause e
-macOS ne alza il clock da ~930 a ~1.400 MHz, quindi ogni token costa circa il 75% di energia in più.
+Il turbo fa lo stesso calcolo in un ordine diverso: mentre gli esperti mancanti arrivano dall'SSD,
+la GPU calcola già l'esperto condiviso e quelli in cache. Cambiano solo gli arrotondamenti. È
+**spento di default**: la GPU lavora senza pause e macOS ne alza il clock da ~950 a ~1.500 MHz,
+quindi ogni token costa circa il doppio di energia. Funziona anche il blocco MTP della GGUF
+(`QWEN4_TURBO=mtp`, esatto, 72–76% di bozze accettate), ma nella stessa prova era più lento dello
+split (~11 contro ~13,8 tok/s) a parità di energia, e i due insieme non aggiungono nulla.
 La velocità è limitata dalla banda di memoria (~3 GB di pesi letti per token) e dalla latenza dell'SSD
 quando un esperto non è in cache. Le scorciatoie che guadagnano velocità a scapito della qualità sono
 state misurate e scartate:

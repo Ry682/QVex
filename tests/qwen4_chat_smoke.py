@@ -11,6 +11,7 @@ import sys, threading
 from dataclasses import replace
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from engine import qwen4_backend
 from engine.engine import Engine
 from engine.qwen4_backend import QWEN4_DIR
 
@@ -63,7 +64,12 @@ msgs += [{"role": "assistant", "content": r["content"]}, {"role": "user", "conte
 r = ask(msgs, True, budget=48, max_tokens=150)
 show("T4", r)
 s4 = r["stats"]
-assert s4["mtp_cycles"] > 0 and s4["mtp_accepted"] > 0 and r["content"].strip(), s4
-print(f"    MTP: {s4['mtp_accepted']}/{s4['mtp_cycles']} drafts accepted")
+assert r["content"].strip(), s4
+if qwen4_backend.TURBO == "mtp":
+    assert s4["mtp_cycles"] > 0 and s4["mtp_accepted"] > 0, s4
+    print(f"    MTP: {s4['mtp_accepted']}/{s4['mtp_cycles']} drafts accepted")
+else:                                   # split turbo: no MTP steps
+    assert s4["mtp_cycles"] == 0, s4
+    print(f"    turbo (split): {s4['decode_tps']} tok/s")
 eng.set_mtp_mode("off")
 print("OK")

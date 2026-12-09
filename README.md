@@ -19,7 +19,7 @@ client are included.
   - Qwen4 (`qwen4exp`): DeltaNet and attention, a 256-expert MoE, hyper-connections, PLE n-gram embeddings and QSA sparse attention, checked layer by layer against llama.cpp.
 - **Models larger than RAM**: Qwen4's 36 GB GGUF is read in place. Its weights stay in their GGUF formats, Metal kernels compute on them directly, and the routed experts stream into an LRU cache sized from free memory.
 - **Thermal governor**: caps tok/s and pauses prefill to stay under a target temperature (Eco 70 °C / Balanced 80 °C / Max 95 °C). Power and temperature come from [`macmon`](https://github.com/vladkens/macmon), no sudo.
-- **Exact MTP speculative decoding** ("turbo") with each model's own MTP head. The state is rolled back when a draft is rejected. Turbo is faster but costs more energy per token, so it is opt-in or used only with thermal headroom.
+- **Turbo mode**, faster but more energy per token, so it is opt-in or used only with thermal headroom. Qwen3.5-9B uses exact MTP speculative decoding with its own MTP head (the state is rolled back when a draft is rejected). Qwen4 uses the split schedule: the GPU computes the cached experts while the missing ones load from the SSD.
 - **qvex-q4** ([weights on Hugging Face](https://huggingface.co/Ry682/qvex-q4)): a 4-bit Qwen3.5-9B quantization built with an importance matrix (imatrix). It has **2.7x lower KL** than the stock MLX 4-bit at the same speed and memory.
 - **Agent mode** with sandboxed tools; writing files and running Python require confirmation.
 - **Terminal client** (`./qvex`): chat, one-shot answers with pipes, and agent mode with y/N approvals.
@@ -42,7 +42,7 @@ client are included.
 
 Open http://127.0.0.1:8080 and press **Load**. Options: `--model DIR|9b|qwen4`, `--port`, `--mode eco|balanced|max`, `--mtp-mode off|auto|on`, `--preload`.
 
-For Qwen3.5-9B, turbo mode (speculative decoding) needs the MTP head, downloaded once (Qwen4's is inside its GGUF):
+For Qwen3.5-9B, turbo mode (speculative decoding) needs the MTP head, downloaded once (Qwen4's turbo needs no download):
 
 ```bash
 .venv/bin/python tools/fetch_mtp.py --bits 4
@@ -108,7 +108,7 @@ Setup (36 GB download):
 is identical to it, which the script checks.
 
 Run it with `./start.sh --model qwen4` or `./qvex --model qwen4`. In the terminal, `/turbo on|off|auto`
-toggles MTP speculative decoding. Close memory-hungry apps first: every GB left free goes to the
+toggles turbo, the split schedule. Close memory-hungry apps first: every GB left free goes to the
 expert cache and saves SSD reads.
 
 Measured on a MacBook Air M5 16 GB (fanless), varied Italian/English/code prompts, cache warm:
@@ -116,13 +116,16 @@ Measured on a MacBook Air M5 16 GB (fanless), varied Italian/English/code prompt
 | | Speed | Energy | Temperature |
 |---|---|---|---|
 | decode, default | 8.5–12 tok/s | 0.34–0.40 J/token | 50–60 °C |
-| decode, `/turbo on` (MTP, 76% drafts accepted) | 11–13.5 tok/s | 0.59–0.66 J/token | 60–73 °C |
+| decode, `/turbo on` (split) | 11–14 tok/s | 0.58–0.71 J/token | 60–71 °C |
 | prompt, 8,192 tokens | ~96 tok/s | 80 mJ/token | ~70 °C |
 | decode after 8,192 tokens | 6–8 tok/s | 0.51–0.54 J/token | ~70 °C |
 
-MTP is exact: each draft is kept only when the model samples that same token, so the output
-distribution does not change. It is **off by default**: the GPU then runs back to back, and macOS
-raises its clock from ~930 to ~1,400 MHz, so a token costs ~75% more energy.
+Turbo computes the same thing in a different order: while the missing experts load from the SSD,
+the GPU already runs the shared expert and the cached ones. Only float rounding changes. It is
+**off by default**: the GPU then runs back to back, and macOS raises its clock from ~950 to
+~1,500 MHz, so a token costs about twice the energy. The GGUF's MTP block also works
+(`QWEN4_TURBO=mtp`, exact, 72–76% of drafts accepted), but in the same run it was slower than split
+(~11 vs ~13.8 tok/s) at the same energy, and the two together add nothing.
 Speed is limited by memory bandwidth (~3 GB of weights read per token) and by SSD latency on expert
 misses. Shortcuts that would trade quality for speed were measured and rejected: re-quantizing the
 dense weights, fewer experts per token, and skipping missing experts. The KL measurements are in
